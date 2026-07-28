@@ -151,6 +151,56 @@ public class PlanExecuteAgent {
         this.toolRegistry.setScopedMemorySaver(this.memoryManager::storeFact);
         this.planner.setProjectMemorySupplier(this::buildProjectMemoryContext);
     }
+    //新增失败类型判断:
+    private enum ErrorType {
+
+        TRANSIENT,     // 临时错误，可以重试
+
+        PERMANENT      // 永久错误，不重试
+    };
+    //增加错误分类方法
+    private ErrorType classifyError(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            // 1. 网络超时
+            if (current instanceof TimeoutException
+                    || current instanceof java.net.SocketTimeoutException
+                    || current instanceof java.net.ConnectException) {
+
+                return ErrorType.TRANSIENT;
+            }
+
+            // 2. HTTP异常
+            String message = current.getMessage();
+            if (message != null) {
+                String msg = message.toLowerCase();
+                // 限流
+                if (msg.contains("429")
+                        || msg.contains("rate limit")
+                        || msg.contains("too many requests")) {
+                    return ErrorType.TRANSIENT;
+                }
+                // 服务暂时不可用
+                if (msg.contains("500")
+                        || msg.contains("502")
+                        || msg.contains("503")
+                        || msg.contains("504")
+                        || msg.contains("service unavailable")) {
+                    return ErrorType.TRANSIENT;
+                }
+                // 网络断开
+                if (msg.contains("connection reset")
+                        || msg.contains("connection refused")) {
+
+                    return ErrorType.TRANSIENT;
+                }
+            }
+            current = current.getCause();
+        }
+        return ErrorType.PERMANENT;
+    }
+    //增加 Retry Policy
+    private static final int MAX_RETRIES = 3;
 
     private static PrintStream deferredSystemOut() {
         return new PrintStream(new OutputStream() {
@@ -359,6 +409,13 @@ public class PlanExecuteAgent {
                 .toList();
     }
 
+    /**
+     * 你现在这个 executeTaskBatch() 的职责是：
+     * 找出当前可执行任务
+     * 单个任务直接执行
+     * 多个任务并行执行
+     * 收集执行结果
+     */
     private List<TaskExecutionResult> executeTaskBatch(ExecutionPlan plan, List<Task> executableTasks,
                                                        StreamState streamState) {
         if (executableTasks.size() == 1) {
@@ -367,11 +424,19 @@ public class PlanExecuteAgent {
             out.println("▶️ 执行任务 [" + task.getId() + "]: " + task.getDescription());
             task.markStarted();
 
-            try {
-                return List.of(TaskExecutionResult.success(task, executeTask(plan.getGoal(), plan, task, streamState, out)));
-            } catch (Exception e) {
-                return List.of(TaskExecutionResult.failure(task, e));
-            }
+//            try {
+//                return List.of(TaskExecutionResult.success(task, executeTask(plan.getGoal(), plan, task, streamState, out)));
+//            } catch (Exception e) {
+//                return List.of(TaskExecutionResult.failure(task, e));
+//            }
+            return List.of(
+                    executeTaskWithRetry(
+                            plan,
+                            task,
+                            streamState,
+                            out
+                    )
+            );
         }
 
         String parallelTaskIds = executableTasks.stream()
@@ -394,12 +459,24 @@ public class PlanExecuteAgent {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 buffers.put(task.getId(), baos);
                 PrintStream taskOut = new PrintStream(baos, true, StandardCharsets.UTF_8);
+//                futures.add(executor.submit(() -> {
+//                    try {
+//                        return TaskExecutionResult.success(task, executeTask(plan.getGoal(), plan, task, streamState, taskOut));
+//                    } catch (Exception e) {
+//                        return TaskExecutionResult.failure(task, e);
+//                    }
+//                }));
                 futures.add(executor.submit(() -> {
-                    try {
-                        return TaskExecutionResult.success(task, executeTask(plan.getGoal(), plan, task, streamState, taskOut));
-                    } catch (Exception e) {
-                        return TaskExecutionResult.failure(task, e);
-                    }
+
+
+                    return executeTaskWithRetry(
+                            plan,
+                            task,
+                            streamState,
+                            taskOut
+                    );
+
+
                 }));
             }
 
@@ -433,7 +510,79 @@ public class PlanExecuteAgent {
             executor.shutdownNow();
         }
     }
+    //新增的
+    //5. 增加退避等待
+    private void sleepBeforeRetry(int retry){
 
+        try {
+            long delay =
+                    1000L * (1L << retry);
+            delay += ThreadLocalRandom.current()
+                    .nextLong(500);
+            Thread.sleep(delay);
+        } catch(InterruptedException e){
+            Thread.currentThread()
+                    .interrupt();
+        }
+    }
+
+    private TaskExecutionResult executeTaskWithRetry(
+            ExecutionPlan plan,
+            Task task,
+            StreamState streamState,
+            PrintStream taskOut) {
+        Exception lastException = null;
+        for (int retry = 0; retry <= MAX_RETRIES; retry++) {
+            try {
+                // 第一次不打印retry
+                if (retry > 0) {
+                    taskOut.println(
+                            "🔄 重试任务 ["
+                                    + task.getId()
+                                    + "] 第 "
+                                    + retry
+                                    + " 次\n"
+                    );
+                    sleepBeforeRetry(retry);
+                }
+                return TaskExecutionResult.success(
+                        task,
+                        executeTask(
+                                plan.getGoal(),
+                                plan,
+                                task,
+                                streamState,
+                                taskOut
+                        )
+                );
+            } catch (Exception e) {
+                lastException = e;
+                ErrorType errorType =
+                        classifyError(e);
+                log.warn(
+                        "Task {} failed retry={} type={}",
+                        task.getId(),
+                        retry,
+                        errorType
+                );
+                /*
+                 * 永久错误：
+                 * 参数错误
+                 * 工具不存在
+                 * 代码错误
+                 *
+                 * 不需要继续retry
+                 */
+                if(errorType == ErrorType.PERMANENT){
+                    break;
+                }
+            }
+        }
+        return TaskExecutionResult.failure(
+                task,
+                lastException
+        );
+    }
     private static final int MAX_TASK_ITERATIONS = 5;
 
     /**
